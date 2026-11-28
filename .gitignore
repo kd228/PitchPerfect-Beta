@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Pipeline output (generated stems and maps; large and song-specific)
+backend/data/
+data/
+
+# Secrets
+.env
+
+# OS
+.DS_Store
