@@ -560,10 +560,36 @@ function normalizeMap(raw) {
 
 /* ----------------------------- Transports --------------------------- */
 // Every transport exposes: play(), pause(), seek(t), time (song seconds), playing, destroy(), setMix(guide, band)
-let audioCtx = null;
+let audioCtx = null, outBus = null, outEl = null;
+const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 function getCtx() {
-  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+  if (!audioCtx) {
+    // iOS 17+: "playback" session = Web Audio keeps playing when the ring/silent switch is on silent
+    try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+  }
   return audioCtx;
+}
+/** Master bus every synth voice goes through. On older iOS it plays through an <audio> element, which ignores the silent switch. */
+function audioOut() {
+  const c = getCtx();
+  if (outBus) return outBus;
+  outBus = c.createGain(); outBus.gain.value = 1;
+  if (IS_IOS && !navigator.audioSession && c.createMediaStreamDestination) {
+    const dest = c.createMediaStreamDestination();
+    outBus.connect(dest);
+    outEl = new Audio(); outEl.setAttribute('playsinline', ''); outEl.srcObject = dest.stream;
+  } else {
+    outBus.connect(c.destination);
+  }
+  return outBus;
+}
+/** Call from a tap/click/key: resumes the context and plays a silent tick, which "unlocks" audio on Safari. */
+function unlockAudio() {
+  const c = getCtx(); audioOut();
+  if (c.state !== 'running') c.resume().catch(() => {});
+  try { const s = c.createBufferSource(); s.buffer = c.createBuffer(1, 1, c.sampleRate); s.connect(c.destination); s.start(0); } catch (e) {}
+  if (outEl && outEl.paused) outEl.play().catch(() => {});
 }
 
 /** Web Audio backing band generated from the map: pad chords, bass, drums, optional guide melody. */
@@ -571,7 +597,7 @@ class SynthTransport {
   constructor(map, mix) {
     this.kind = 'synth'; this.map = map; this.ctx = getCtx();
     const c = this.ctx;
-    this.out = c.createGain(); this.out.gain.value = 0.9; this.out.connect(c.destination);
+    this.out = c.createGain(); this.out.gain.value = 1.1; this.out.connect(audioOut());
     this.guide = c.createGain(); this.guide.connect(this.out);
     this.band = c.createGain(); this.band.connect(this.out);
     this.padFilter = c.createBiquadFilter(); this.padFilter.type = 'lowpass'; this.padFilter.frequency.value = 1400; this.padFilter.connect(this.band);
@@ -591,7 +617,7 @@ class SynthTransport {
     }
     return ev.sort((a, b) => a.t - b.t);
   }
-  setMix(guide, band) { this.guide.gain.value = guide * 0.5; this.band.gain.value = band; }
+  setMix(guide, band) { this.guide.gain.value = guide * 0.8; this.band.gain.value = band; }
   get time() { return this.playing ? this.ctx.currentTime - this.startAt : this.pos; }
   play() {
     if (this.playing) return;
@@ -1136,12 +1162,25 @@ const App = {
     const tr = state.transport; if (!tr) return;
     if (tr.playing) tr.pause();
     else {
+      unlockAudio();
       if (state.finished || tr.time >= (state.map.playDuration || state.map.duration) - 0.2) this.restart(false);
       tr.play();
+      this.checkSound();
     }
     setTimeout(() => this.updatePlayBtn(), 60); this.updatePlayBtn();
   },
+  /** If the browser still hasn't started audio shortly after Play, say why instead of failing silently. */
+  checkSound() {
+    setTimeout(() => {
+      const c = getCtx();
+      if (state.transport && state.transport.kind === 'synth' && c.state !== 'running') {
+        c.resume().catch(() => {});
+        toast('Your browser is holding back sound. Tap Play again. On iPhone, also check the silent switch and the volume.', 7000);
+      }
+    }, 700);
+  },
   restart(play = true) {
+    unlockAudio();
     const tr = state.transport; if (!tr) return;
     tr.seek(0); Scorer.rewind(0); state.tracker.reset(); state.trace = [];
     $('results').hidden = true; this.updateScoreUI();
@@ -1323,6 +1362,7 @@ const App = {
   },
   init() {
     Renderer.init(); this.bindUI(); this.renderList(); this.renderApiStatus();
+    for (const ev of ['pointerdown', 'keydown', 'touchend']) window.addEventListener(ev, unlockAudio, { capture: true, passive: true });
     this.loadSong(PRESETS[0]);
     requestAnimationFrame(() => this.frame());
   }
